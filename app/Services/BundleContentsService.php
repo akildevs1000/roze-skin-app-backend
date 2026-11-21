@@ -23,6 +23,25 @@ use Illuminate\Support\Facades\DB;
 class BundleContentsService
 {
     /**
+     * The bundles that list their contents, by WordPress product id.
+     *
+     * Deliberately a named list rather than "every bundle". When this was
+     * first built it applied to all of them, and the Combo Pack, Trio Pack,
+     * Family Pack, Mega Pack and Skincare Set - which had always printed as a
+     * single line and which staff are used to reading that way - suddenly grew
+     * three to six extra rows each. The owner asked for those back as they
+     * were.
+     *
+     * So contents are listed only where somebody has asked for them. Add an id
+     * here to turn it on for another bundle; nothing else needs changing.
+     *
+     *   61972  ROZE Glow Routine
+     */
+    private const LISTS_CONTENTS = [
+        '61972',
+    ];
+
+    /**
      * wp_product_id => [['name' => ..., 'qty' => ...], ...]
      *
      * Only maps with two or more components: a one-to-one map is an ordinary
@@ -43,6 +62,10 @@ class BundleContentsService
         foreach ($maps as $map) {
             if ($map->items->count() < 2) {
                 continue;
+            }
+
+            if (! in_array((string) $map->wp_product_id, self::LISTS_CONTENTS, true)) {
+                continue;   // prints as a single line, as it always has
             }
 
             $components = [];
