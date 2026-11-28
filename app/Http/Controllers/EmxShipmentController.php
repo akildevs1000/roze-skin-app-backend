@@ -28,6 +28,19 @@ use Illuminate\Support\Facades\Log;
  */
 class EmxShipmentController extends Controller
 {
+    /**
+     * How old an invoice may be and still be booked from v2.
+     *
+     * This app books at the moment of converting, so its own invoices get an
+     * AWB straight away. What v2 is for is the retry: an invoice converted in
+     * the last few days whose booking failed because EMX was down or refused
+     * it. Anything older without an AWB is a stale record, not a parcel
+     * waiting to go - on 28 Nov 2026 every one of the 174 such invoices was
+     * over 90 days old, and booking any of them would have sent a driver to
+     * collect something long since delivered.
+     */
+    public const MAX_AGE_DAYS = 7;
+
     public function store(Request $request, EmxShipmentService $emx)
     {
         $expected = (string) config('services.emx_bridge.key');
@@ -71,6 +84,16 @@ class EmxShipmentController extends Controller
             return response()->json([
                 'status'  => 'invoice_closed',
                 'message' => "This invoice is {$invoice->status}, so it cannot be shipped.",
+            ], 422);
+        }
+
+        /* A dry run is only a look, so it is allowed at any age. A real
+           booking is not. */
+        $converted = $invoice->converted_to_invoice_at ?? $invoice->created_at;
+        if (! $dryRun && $converted && now()->diffInDays($converted) > self::MAX_AGE_DAYS) {
+            return response()->json([
+                'status'  => 'too_old',
+                'message' => 'This invoice is more than ' . self::MAX_AGE_DAYS . ' days old. An order this old with no AWB was almost certainly sent some other way - book it in the EMX portal if it really still needs to go.',
             ], 422);
         }
 

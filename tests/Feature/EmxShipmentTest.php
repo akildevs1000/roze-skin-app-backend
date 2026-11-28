@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Http\Controllers\EmxShipmentController;
 use App\Models\Customer;
 use App\Models\Invoice;
 use App\Models\Order;
@@ -329,6 +330,30 @@ class EmxShipmentTest extends TestCase
             $this->bridge()->assertStatus(422)->assertJson(['status' => 'invoice_closed']);
         }
         Http::assertNothingSent();
+    }
+
+    /** @test */
+    public function the_endpoint_will_not_book_an_old_invoice_but_will_still_dry_run_it(): void
+    {
+        DB::table('invoices')->where('id', $this->invoice->id)->update([
+            'converted_to_invoice_at' => now()->subDays(EmxShipmentController::MAX_AGE_DAYS + 1),
+        ]);
+
+        $this->bridge()->assertStatus(422)->assertJson(['status' => 'too_old']);
+        $this->bridge(['dry_run' => true])->assertOk()->assertJson(['status' => 'dry_run']);
+
+        Http::assertNothingSent();
+    }
+
+    /** @test */
+    public function an_invoice_inside_the_age_limit_can_be_booked(): void
+    {
+        DB::table('invoices')->where('id', $this->invoice->id)->update([
+            'converted_to_invoice_at' => now()->subDays(EmxShipmentController::MAX_AGE_DAYS - 1),
+        ]);
+        $this->fakeEmx();
+
+        $this->bridge()->assertOk()->assertJson(['status' => 'created']);
     }
 
     /** @test */
