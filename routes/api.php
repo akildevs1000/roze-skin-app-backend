@@ -214,6 +214,21 @@ Route::post('emx/shipments', [EmxShipmentController::class, 'store'])
 
 /*
 |--------------------------------------------------------------------------
+| Orders and invoices from the v2 panel
+|--------------------------------------------------------------------------
+|
+| The SAME controller actions as `orders` and `invoices` above - the ones the
+| old screens and the website use - reached through V2Bridge, which adds the
+| shared key and a plain JSON answer around them. Nothing in those actions
+| changes, so an order made in v2 is made exactly as any other.
+*/
+Route::prefix('v2')->middleware(['force.json', 'throttle:60,1'])->group(function () {
+    Route::post('orders', [OrderController::class, 'store'])->middleware('v2.bridge:order');
+    Route::post('invoices', [InvoiceController::class, 'store'])->middleware('v2.bridge:invoice');
+});
+
+/*
+|--------------------------------------------------------------------------
 | ChatGPT read-only integration
 |--------------------------------------------------------------------------
 |

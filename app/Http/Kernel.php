@@ -74,5 +74,7 @@ class Kernel extends HttpKernel
         'force.json' => \App\Http\Middleware\ForceJsonRequest::class,
         'db.readonly' => \App\Http\Middleware\UseReadOnlyConnection::class,
         'chatgpt.log' => \App\Http\Middleware\LogChatGptRequest::class,
+        // The v2 panel's way in: shared key + a plain JSON answer around the unchanged order / invoice actions.
+        'v2.bridge' => \App\Http\Middleware\V2Bridge::class,
     ];
 }
