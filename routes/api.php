@@ -8,6 +8,7 @@ use App\Http\Controllers\ChatGpt\ReadOnlyController as ChatGptReadOnlyController
 use App\Http\Controllers\CityController;
 use App\Http\Controllers\CustomerController;
 use App\Http\Controllers\DeliveryServiceController;
+use App\Http\Controllers\EmxShipmentController;
 use App\Http\Controllers\InvoiceController;
 use App\Http\Controllers\MenuController;
 use App\Http\Controllers\OrderController;
@@ -197,6 +198,20 @@ Route::get('/test-mail', function() {
     });
     return 'Check your inbox/logs';
 });
+/*
+|--------------------------------------------------------------------------
+| EMX bookings from the v2 panel
+|--------------------------------------------------------------------------
+|
+| v2.rozeskin.com can only read this database, so it books EMX shipments by
+| asking this app, which owns the write. Server to server, behind a shared
+| key (EMX_BRIDGE_KEY in both apps' .env) - not Sanctum, because the caller is
+| v2's server rather than a signed-in user, and each request names the person
+| who asked in `requested_by` for the log. See EmxShipmentController.
+*/
+Route::post('emx/shipments', [EmxShipmentController::class, 'store'])
+    ->middleware(['force.json', 'throttle:30,1']);
+
 /*
 |--------------------------------------------------------------------------
 | ChatGPT read-only integration

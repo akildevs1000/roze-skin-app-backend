@@ -3,12 +3,11 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\Invoice\ValidationRequest;
-use App\Jobs\SendEmail;
 use App\Models\Customer;
 use App\Models\Invoice;
 use App\Models\Order;
-use App\Models\Template;
 use App\Services\BundleContentsService;
+use App\Services\EmxShipmentService;
 use App\Services\StockSyncService;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Carbon\Carbon;
@@ -305,227 +304,60 @@ class InvoiceController extends Controller
         return response()->json();
     }
 
+    /**
+     * Book the EMX shipment for a freshly converted order and hand back its
+     * label. The booking itself is EmxShipmentService::ship() - shared with
+     * the v2 panel, and the only place that talks to EMX - so this method is
+     * just the convert-to-invoice screen's wording for each outcome.
+     *
+     * Every non-label answer has to be JSON, not a bare string / false / null.
+     * The caller requests this response as a blob and saves it straight to
+     * disk as invoice.pdf, so anything that is not real PDF bytes used to
+     * download as an unopenable "PDF".
+     */
     public function handleEMXOrder($order_id, $box_dimension = "Small")
     {
-        Log::channel('order_emx')->info("EMX Payload Start: $order_id");
+        $box = $box_dimension ?: 'Small';
+        $result = app(EmxShipmentService::class)->ship((int) $order_id, $box, false, 'invoice-app');
 
-        $order = Order::with("delivery_service")->find($order_id);
+        switch ($result['status']) {
+            case EmxShipmentService::CREATED:
+            case EmxShipmentService::EXISTING:
+                return $this->show(Order::with('delivery_service')->find($order_id), $box);
 
-        // Every early exit below has to answer as JSON, not as a bare string /
-        // false / null. The caller requests this response as a blob and saves
-        // it straight to disk as invoice.pdf, so anything that is not real PDF
-        // bytes used to download as an unopenable "PDF".
-        if (!$order) {
-            Log::channel('order_emx')->info("Order not found: $order_id");
-            Log::channel('order_emx')->info("EMX Payload End: $order_id");
-            return response()->json([
-                'label' => false,
-                'message' => "Invoice saved. Order $order_id was not found, so no shipping label was created.",
-            ]);
+            case EmxShipmentService::NOT_FOUND:
+                $message = "Invoice saved. Order $order_id was not found, so no shipping label was created.";
+                break;
+
+            case EmxShipmentService::NOT_EMX:
+                $message = 'Invoice saved. This order does not ship with EMX, so there is no shipping label to print.';
+                break;
+
+            case EmxShipmentService::BUSY:
+                $message = 'Invoice saved. A shipment for this order is being created right now - try again in a moment.';
+                break;
+
+            case EmxShipmentService::REJECTED:
+                $message = 'Invoice saved, but EMX rejected the shipment request, so no label was produced.';
+                break;
+
+            default:
+                $message = 'Invoice saved, but ' . lcfirst($result['message']);
         }
 
-        if (optional($order->delivery_service)->name !== "EMX") {
-            return response()->json([
-                'label' => false,
-                'message' => 'Invoice saved. This order does not ship with EMX, so there is no shipping label to print.',
-            ]);
-        }
-
-        $awb = $order->tracking_number;
-
-        if ($awb) {
-            Log::channel('order_emx')->info("Skipping EMX Shipment becasue awbNumber is already sent to EMX: $awb");
-            return $this->show($order, $box_dimension);
-        }
-
-        Log::channel('order_emx')->info("Sending to EMX Shipment becasue for this order: $order_id");
-
-        // if ($order?->delivery_service?->name !== "EMX") {
-        //     Log::channel('order_emx')->info("Order delivery server is not EMX: $order_id");
-        //     Log::channel('order_emx')->info("EMX Payload End: $order_id");
-        //     return;
-        // }
-
-        $customer =  $order->customer;
-        // Address frozen onto this order; fall back to the customer's current one.
-        $shipTo = $order->shippingAddress ?? optional($customer)->shipping_address;
-        $isCod = $order->payment_method == 'COD' || $order->payment_method == 'cod';
-
-        $data = [
-            "weight" => [
-                "value" => 250,
-                "unit" => "Grams",
-            ],
-
-            "shipper" => [
-                "contact" => [
-                    "name" => "Roze Skincare",
-                    "mobileNumber" => "0529048025",
-                    "phoneNumber" => "0529048025",
-                    "emailAddress" => "rozeskincaredubai@gmail.com",
-                    "companyName" => "Roze Skincare",
-                ],
-                "address" => [
-                    "line1" => "DRS JAFFER'S BLDG - SHOP NO 4 - Al Nahdha street - 83481 - Al Souq Al Kabeer",
-                    "city" => "Dubai",
-                    "countryCode" => "AE",
-                    "zipCode" => "83481",
-                ],
-            ],
-
-            "consignee" => [
-                "contact" => [
-                    "name" => $customer->full_name,
-                    "mobileNumber" => $customer->whatsapp,
-                    "phoneNumber" => $customer->phone,
-                    "emailAddress" => $customer->email ?? "test@test.com",
-                    "companyName" => $customer->full_name,
-                ],
-                "address" => [
-                    "line1" => $this->addressWithSpecialInstructions($shipTo?->address_1 ?? "No Address given", $order->special_instructions),
-                    "city" => $shipTo?->city ?? "No City given",
-                    "countryCode" => "AE",
-                    "zipCode" => "00000",
-                ],
-            ],
-
-            "dimensions" => $this->getBoxDimension($box_dimension ?? "Small"),
-
-            "account" => [
-                "number" => env("EMX_ACCOUNT_NO"),
-            ],
-
-            "productCode" => "Domestic",
-            "serviceType" => "None",
-            "printType" => "AWBAndLabel", // LabelOnly (not working), AWBOnly,AWBAndLabel,None
-            "numberOfPieces" => 1,
-            "referenceNumber1" => (string) ($order->order_id ?? ""),
-            "specialNotes" => $order->special_instructions ?? "Fragile handle with care",
-            "deliveryType" => "DoorToDoor",
-            "contentType" => "NonDocument",
-
-            "isCod" => $isCod,
-
-            "commodityDescription" => "Medicine",
-
-            "declaredValue" => [
-                "amount" => $order->total,
-                "currency" => $order->currency ?? "AED",
-            ],
-
-            "coDAmount" => [
-                "amount" => $isCod ? $order->total : "00.00",
-                "currency" => $order->currency ?? "AED",
-            ],
-        ];
-
-        $headers = [
-            'Content-Type' => 'application/json',
-            'x-api-key'    => env('EMX_ORDER_CREATE_API_KEY'),
-        ];
-
-        $options = [
-            'max_body_length' => -1,      // unlimited
-            'max_content_length' => -1,   // unlimited
-        ];
-
-        Log::channel('order_emx')->info("EMX Payload");
-        Log::channel('order_emx')->info(json_encode($data, JSON_PRETTY_PRINT));
-
-        try {
-            $response = Http::withOptions($options)
-                ->withHeaders($headers)
-                ->post(env('EMX_BASE_URL') . "/Shipments/create", $data);
-
-            if (!$response->successful()) {
-                Log::channel('order_emx')->error('EMX API returned an error', [
-                    'status' => $response->status(),
-                    'body'   => $response->body(),
-                ]);
-
-                Log::channel('order_emx')->info("EMX Payload End: $order_id");
-
-                return response()->json([
-                    'label' => false,
-                    'message' => 'Invoice saved, but EMX rejected the shipment request, so no label was produced.',
-                ]);
-            }
-
-            Log::channel('order_emx')->info('EMX API request successful', [
-                'response' => json_encode($response->json()),
-            ]);
-
-            Log::channel('order_emx')->info("EMX Payload End: $order_id");
-
-            $response = $response->json();
-
-            $awb = $response['awbNumber'] ?? null;
-            $labelUrl = $response['labelUrl'] ?? null;
-
-            $order->tracking_number = $awb;
-
-            $order->save();
-
-            Log::channel('order_emx')->info("📦 EMX Shipment Created", [
-                'awb'       => $awb,
-                'labelUrl'  => $labelUrl
-            ]);
-
-            if ($awb > 0) {
-                $this->dispatchOrderEmail($customer, $order);
-            }
-
-
-            return $this->show($order, $box_dimension);
-        } catch (\Exception $e) {
-            Log::channel('order_emx')->error('EMX API request failed', [
-                'error' => $e->getMessage(),
-                'trace' => $e->getTraceAsString(),
-            ]);
-
-            Log::channel('order_emx')->info("EMX Payload End: $order_id");
-
-            return response()->json([
-                'label' => false,
-                'message' => 'Invoice saved, but the EMX request failed, so no label was produced.',
-            ]);
-        }
+        return response()->json(['label' => false, 'message' => $message]);
     }
 
+    /** Kept for show() and older callers; the logic lives in EmxShipmentService. */
     public function addressWithSpecialInstructions($address, $specialInstructions)
     {
-        $specialInstructions = trim((string) $specialInstructions);
-
-        if ($specialInstructions === "") {
-            return $address;
-        }
-
-        return "{$address} ({$specialInstructions})";
+        return app(EmxShipmentService::class)->consigneeAddress($address, $specialInstructions);
     }
 
+    /** Kept for show() and older callers; the logic lives in EmxShipmentService. */
     public function getBoxDimension($box = "Small")
     {
-        $arr = [
-            "Small" => [
-                "length" => 23,
-                "width" => 14,
-                "height" => 4,
-                "unit" => "Centimetre",
-            ],
-            "Medium" => [
-                "length" => 35,
-                "width" => 20,
-                "height" => 15,
-                "unit" => "Centimetre",
-            ],
-            "Large" => [
-                "length" => 75,
-                "width" => 35,
-                "height" => 35,
-                "unit" => "Centimetre",
-            ]
-        ];
-        return $arr[$box] ?? $arr["Small"]; // fallback to Small if invalid
+        return app(EmxShipmentService::class)->boxDimensions($box);
     }
 
     public function printLabel($awb, $labelUrl = null)
@@ -668,44 +500,9 @@ class InvoiceController extends Controller
             ->header('Access-Control-Expose-Headers', 'Content-Disposition');
     }
 
+    /** Kept for the dispatch:mail command; the logic lives in EmxShipmentService. */
     public function dispatchOrderEmail($customer, $order): void
     {
-        $templates = Template::whereActionId(["action_id" => Template::ORDER_DISPATCHED])->orderBy("id", "desc")->get();
-
-        if (! count($templates)) {
-            return;
-        }
-
-        $messageData = (new OrderController)->prepareMessage($templates, $customer, $order);
-
-        if (empty($messageData['email'])) {
-            return;
-        }
-
-        $recipient = trim((string) optional($customer)->email);
-
-        /* Addresses get typed in by hand and arrive with stray spaces -
-           "rekha.Nirbhay @gmail.com" is a real one from this shop's data.
-           Gmail answers 553 and the mailer throws, which used to take the
-           whole convert-to-invoice down with it. An address nobody can send
-           to is a customer-record problem, not a reason to refuse to invoice
-           the order, so it is logged and skipped. */
-        if ($recipient === '' || ! filter_var($recipient, FILTER_VALIDATE_EMAIL)) {
-            Log::channel('order_emx')->warning('Dispatch email skipped - address is not usable', [
-                'order_id' => optional($order)->order_id,
-                'recipient' => $recipient,
-            ]);
-            return;
-        }
-
-        $emailPayload = [
-            'recipient' => $recipient,
-            'text'      => $messageData['email'], // Message Body
-            'subject'   => "Order Dispatched",
-        ];
-
-        SendEmail::dispatch($emailPayload);
-
-        Log::channel('order_emx')->info('EMX API Email Dispatch Request', $emailPayload);
+        app(EmxShipmentService::class)->sendDispatchEmail($customer, $order);
     }
 }

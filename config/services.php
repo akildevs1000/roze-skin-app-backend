@@ -31,4 +31,13 @@ return [
         'region' => env('AWS_DEFAULT_REGION', 'us-east-1'),
     ],
 
+    /*
+     * The shared secret the v2 panel (v2.rozeskin.com) sends to book EMX
+     * shipments through this app. The same value sits in v2's .env. Empty
+     * switches the endpoint off. See EmxShipmentController.
+     */
+    'emx_bridge' => [
+        'key' => env('EMX_BRIDGE_KEY', ''),
+    ],
+
 ];
