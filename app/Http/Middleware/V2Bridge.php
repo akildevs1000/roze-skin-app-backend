@@ -44,11 +44,20 @@ use Symfony\Component\HttpFoundation\Response;
  * Record payment (PaymentController@store), Cancel (OrderController@cancelOrder)
  * and Return (OrderController@returnOrder). Those kinds are listed in CHANGES;
  * 'order' and 'invoice' work exactly as before.
+ *
+ * Phase 3 (30 Nov 2026) adds the last of the old screens: Revert to processing
+ * (OrderController@revertToProcessing), Delete order (OrderController@destroy),
+ * Delete invoice (InvoiceController@destroy) and the API's Delete payment
+ * (PaymentController@destroy) - listed in REMOVALS. Again the unchanged actions;
+ * success is read from the delete (or, for revert, the order saved) itself.
  */
 class V2Bridge
 {
     /** The phase-2 kinds: they update rows that exist, so success is read from updates (and new payments). */
     private const CHANGES = ['order-update', 'invoice-update', 'payment', 'cancel', 'return'];
+
+    /** The phase-3 kinds: they remove rows (revert removes the invoice and saves the order). */
+    private const REMOVALS = ['revert', 'order-delete', 'invoice-delete', 'payment-delete'];
 
     public function handle(Request $request, Closure $next, string $kind)
     {
@@ -84,13 +93,25 @@ class V2Bridge
             Payment::created(function ($p) use (&$payments) { $payments[] = $p->id; });
         }
 
+        // Phase 3: what this request deletes (and, for revert, the order it saves)
+        $removal = in_array($kind, self::REMOVALS, true);
+        $deleted = ['order' => [], 'invoice' => [], 'payment' => []];
+        if ($removal) {
+            Order::saved(function ($o) use (&$savedOrders) { $savedOrders[] = $o->id; });
+            Order::deleted(function ($o) use (&$deleted) { $deleted['order'][] = $o->id; });
+            Invoice::deleted(function ($i) use (&$deleted) { $deleted['invoice'][] = $i->id; });
+            Payment::deleted(function ($p) use (&$deleted) { $deleted['payment'][] = $p->id; });
+        }
+
         Log::channel('orders')->info("v2 bridge: {$kind} requested", [
             'by' => $by, 'ip' => $request->ip(), 'order_id' => $request->input('order_id'),
         ]);
 
         $response = $next($request);
 
-        if ($change) {
+        if ($removal) {
+            $result = $this->removalResult($kind, $request, $response, $savedOrders, $deleted);
+        } elseif ($change) {
             $result = $this->changeResult($kind, $request, $response, $savedOrders, $invoices, $payments);
         } else {
             $result = $kind === 'invoice'
@@ -244,6 +265,54 @@ class V2Bridge
             'restocked' => $body['restocked'] ?? null,
             'message' => (string) ($body['message'] ?? ''),
         ];
+    }
+
+    /**
+     * The answer for a phase-3 removal. Success needs the row the action exists to remove to be gone - read from the
+     * delete itself, because OrderController@destroy answers an unknown order with a 200 whose body is "500" - and,
+     * for revert, the action's own success plus the order saved back to processing.
+     */
+    private function removalResult(string $kind, Request $request, Response $response, array $savedOrders, array $deleted): array
+    {
+        $status = $response->getStatusCode();
+        $body = $this->json($response);
+        $ok = $status >= 200 && $status < 300;
+        $failed = fn (string $default, int $http = 0) => [
+            'ok' => false,
+            'http' => $http ?: ($status >= 400 ? $status : 500),
+            'message' => $body['message'] ?? $default,
+            'errors' => $body['errors'] ?? null,
+        ];
+        $routeId = function (string $name) use ($request): int {
+            $v = $request->route($name);
+
+            return (int) (is_object($v) ? $v->getKey() : $v);
+        };
+
+        if ($kind === 'revert') {
+            if (! $ok || ($body['success'] ?? null) !== true || ! $savedOrders) {
+                return $failed('The order was not moved back to processing.');
+            }
+            $order = Order::find(end($savedOrders));
+
+            return [
+                'ok' => true,
+                'order_id' => $order->id,
+                'order_ref' => (string) $order->order_id,
+                'order_status' => (string) $order->order_status,
+                'invoice_removed' => $deleted['invoice'] ? end($deleted['invoice']) : null,
+                'restocked' => $body['restocked'] ?? null,
+                'message' => (string) ($body['message'] ?? ''),
+            ];
+        }
+
+        $what = ['order-delete' => 'order', 'invoice-delete' => 'invoice', 'payment-delete' => 'payment'][$kind];
+        $id = $routeId($what);
+        if (! $ok || ! in_array($id, $deleted[$what], true)) {
+            return $failed("The {$what} was not deleted.", $ok ? 404 : 0);
+        }
+
+        return ['ok' => true, "{$what}_id" => $id, 'message' => ucfirst($what) . ' deleted.'];
     }
 
     private function json(Response $response): array

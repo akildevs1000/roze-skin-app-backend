@@ -233,6 +233,12 @@ Route::prefix('v2')->middleware(['force.json', 'throttle:60,1'])->group(function
     Route::post('payments', [PaymentController::class, 'store'])->middleware('v2.bridge:payment');
     Route::post('cancel-order', [OrderController::class, 'cancelOrder'])->middleware('v2.bridge:cancel');
     Route::post('return-order', [OrderController::class, 'returnOrder'])->middleware('v2.bridge:return');
+
+    // Phase 3: Revert to processing | Delete order (Orders list) | Delete invoice (invoice list) | the API's Delete payment
+    Route::post('revert-order-to-processing', [OrderController::class, 'revertToProcessing'])->middleware('v2.bridge:revert');
+    Route::delete('orders/{order}', [OrderController::class, 'destroy'])->middleware('v2.bridge:order-delete');
+    Route::delete('invoices/{invoice}', [InvoiceController::class, 'destroy'])->middleware('v2.bridge:invoice-delete');
+    Route::delete('payments/{payment}', [PaymentController::class, 'destroy'])->middleware('v2.bridge:payment-delete');
 });
 
 // v2's EMX PDF (30 Nov 2026): the old convert screen's own AWB sheet, read-only. The key is checked in the controller.
