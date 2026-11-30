@@ -40,4 +40,12 @@ return [
         'key' => env('EMX_BRIDGE_KEY', ''),
     ],
 
+    /*
+     * Where track:emx asks for an EMX parcel's events: the emx-order-tracker
+     * service the customer tracking page uses too. See EmxTrackingService.
+     */
+    'emx_tracking' => [
+        'url' => env('EMX_TRACKING_URL', 'https://emx.rozeskin.com/track'),
+    ],
+
 ];
