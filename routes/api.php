@@ -227,6 +227,9 @@ Route::prefix('v2')->middleware(['force.json', 'throttle:60,1'])->group(function
     Route::post('invoices', [InvoiceController::class, 'store'])->middleware('v2.bridge:invoice');
 });
 
+// v2's EMX PDF (30 Nov 2026): the old convert screen's own AWB sheet, read-only. The key is checked in the controller.
+Route::get('v2/orders/{order}/emx-pdf', [\App\Http\Controllers\V2EmxPdfController::class, 'show'])->middleware(['force.json', 'throttle:60,1']);
+
 /*
 |--------------------------------------------------------------------------
 | ChatGPT read-only integration
