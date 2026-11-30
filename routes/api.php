@@ -225,6 +225,14 @@ Route::post('emx/shipments', [EmxShipmentController::class, 'store'])
 Route::prefix('v2')->middleware(['force.json', 'throttle:60,1'])->group(function () {
     Route::post('orders', [OrderController::class, 'store'])->middleware('v2.bridge:order');
     Route::post('invoices', [InvoiceController::class, 'store'])->middleware('v2.bridge:invoice');
+
+    // Phase 2: the old screens that change what exists - again their own, unchanged actions.
+    // Edit (Orders list) | Edit invoice, incl. its Paid / Unpaid status | Record Payment | Cancel | Return
+    Route::put('orders/{order}', [OrderController::class, 'update'])->middleware('v2.bridge:order-update');
+    Route::put('invoices/{invoice}', [InvoiceController::class, 'update'])->middleware('v2.bridge:invoice-update');
+    Route::post('payments', [PaymentController::class, 'store'])->middleware('v2.bridge:payment');
+    Route::post('cancel-order', [OrderController::class, 'cancelOrder'])->middleware('v2.bridge:cancel');
+    Route::post('return-order', [OrderController::class, 'returnOrder'])->middleware('v2.bridge:return');
 });
 
 // v2's EMX PDF (30 Nov 2026): the old convert screen's own AWB sheet, read-only. The key is checked in the controller.

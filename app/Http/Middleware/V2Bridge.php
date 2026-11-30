@@ -4,6 +4,7 @@ namespace App\Http\Middleware;
 
 use App\Models\Invoice;
 use App\Models\Order;
+use App\Models\Payment;
 use Closure;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -36,9 +37,19 @@ use Symfony\Component\HttpFoundation\Response;
  *    written, and which. That is read from the model events of this request
  *    rather than from the reply, so a failure that the old code reports as
  *    success is still caught.
+ *
+ * Phase 2 (30 Nov 2026) adds the screens that change what already exists, each
+ * again the very same action the old screen uses: Edit order (OrderController@
+ * update), Edit invoice and its Paid / Unpaid status (InvoiceController@update),
+ * Record payment (PaymentController@store), Cancel (OrderController@cancelOrder)
+ * and Return (OrderController@returnOrder). Those kinds are listed in CHANGES;
+ * 'order' and 'invoice' work exactly as before.
  */
 class V2Bridge
 {
+    /** The phase-2 kinds: they update rows that exist, so success is read from updates (and new payments). */
+    private const CHANGES = ['order-update', 'invoice-update', 'payment', 'cancel', 'return'];
+
     public function handle(Request $request, Closure $next, string $kind)
     {
         $expected = (string) config('services.emx_bridge.key');
@@ -64,15 +75,28 @@ class V2Bridge
         Order::created(function ($o) use (&$orders) { $orders[] = $o->id; });
         Invoice::saved(function ($i) use (&$invoices) { $invoices[] = $i->id; });
 
+        // Phase 2: an edit, cancel or return saves an order that already exists; a payment is a new row
+        $savedOrders = [];
+        $payments = [];
+        $change = in_array($kind, self::CHANGES, true);
+        if ($change) {
+            Order::saved(function ($o) use (&$savedOrders) { $savedOrders[] = $o->id; });
+            Payment::created(function ($p) use (&$payments) { $payments[] = $p->id; });
+        }
+
         Log::channel('orders')->info("v2 bridge: {$kind} requested", [
             'by' => $by, 'ip' => $request->ip(), 'order_id' => $request->input('order_id'),
         ]);
 
         $response = $next($request);
 
-        $result = $kind === 'invoice'
-            ? $this->invoiceResult($request, $response, $invoices)
-            : $this->orderResult($response, $orders);
+        if ($change) {
+            $result = $this->changeResult($kind, $request, $response, $savedOrders, $invoices, $payments);
+        } else {
+            $result = $kind === 'invoice'
+                ? $this->invoiceResult($request, $response, $invoices)
+                : $this->orderResult($response, $orders);
+        }
 
         Log::channel('orders')->info("v2 bridge: {$kind} " . ($result['ok'] ? 'done' : 'not done'), $result + ['by' => $by]);
 
@@ -136,6 +160,89 @@ class V2Bridge
             'label' => $isPdf,
             // The convert screen's own wording for the shipping step, when it gave one
             'message' => $isPdf ? 'Invoice saved. EMX shipment booked.' : ($body['message'] ?? 'Invoice saved.'),
+        ];
+    }
+
+    /**
+     * The answer for a phase-2 change. Success needs both a 2xx and the row the action exists to write: the edited
+     * order / invoice saved, the payment created, the order cancelled or returned. Ids come from those events, so v2
+     * can check that the row changed is the one it meant (cancel and return find the order themselves).
+     */
+    private function changeResult(string $kind, Request $request, Response $response, array $orders, array $invoices, array $payments): array
+    {
+        $status = $response->getStatusCode();
+        $body = $this->json($response);
+        $failed = fn (string $default) => [
+            'ok' => false,
+            'http' => $status >= 400 ? $status : 500,
+            'message' => $body['message'] ?? $default,
+            'errors' => $body['errors'] ?? null,
+        ];
+        $ok = $status >= 200 && $status < 300;
+
+        if ($kind === 'order-update') {
+            $id = (int) optional($request->route('order'))->id;
+            if (! $ok || ! in_array($id, $orders, true)) {
+                return $failed('The order was not saved.');
+            }
+            $order = Order::find($id);
+
+            return [
+                'ok' => true,
+                'order_id' => $id,
+                'order_ref' => (string) $order->order_id,
+                'total' => (string) $order->total,
+                'message' => 'Order updated.',
+            ];
+        }
+
+        if ($kind === 'invoice-update') {
+            $id = (int) optional($request->route('invoice'))->id;
+            if (! $ok || ! in_array($id, $invoices, true)) {
+                return $failed('The invoice was not saved.');
+            }
+            $invoice = Invoice::find($id);
+
+            return [
+                'ok' => true,
+                'invoice_id' => $id,
+                'order_id' => (int) $invoice->order_id,
+                'status' => (string) $invoice->status,
+                'message' => 'Invoice updated.',
+            ];
+        }
+
+        if ($kind === 'payment') {
+            if (! $ok || ! $payments) {
+                return $failed('The payment was not saved.');
+            }
+            $payment = Payment::find(end($payments));
+
+            return [
+                'ok' => true,
+                'payment_id' => $payment->id,
+                'invoice_id' => (int) $payment->invoice_id,
+                'status' => (string) Invoice::whereKey($payment->invoice_id)->value('status'),
+                'message' => 'Payment recorded.',
+            ];
+        }
+
+        // cancel / return: the actions answer {success, message}, and on success have saved the order they found
+        if (! $ok || ($body['success'] ?? null) !== true || ! $orders) {
+            return $failed($kind === 'cancel' ? 'The order was not cancelled.' : 'The order was not returned.');
+        }
+        $order = Order::find(end($orders));
+        $invoice = $invoices ? Invoice::find(end($invoices)) : null;
+
+        return [
+            'ok' => true,
+            'order_id' => $order->id,
+            'order_ref' => (string) $order->order_id,
+            'order_status' => (string) $order->order_status,
+            'invoice_id' => $invoice ? $invoice->id : null,
+            'invoice_status' => $invoice ? (string) $invoice->status : null,
+            'restocked' => $body['restocked'] ?? null,
+            'message' => (string) ($body['message'] ?? ''),
         ];
     }
 
